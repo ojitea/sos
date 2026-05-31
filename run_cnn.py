@@ -20,7 +20,7 @@ from tqdm import tqdm
 from sklearn.model_selection import train_test_split
 
 from data import DataLoader
-from models import create_cnn_from_params
+from models import create_cnn_from_params, set_seed
 from cso import CatSwarmOptimizer
 
 
@@ -68,11 +68,31 @@ def create_cnn_objective(
     eval_count = [0]
     best_so_far = [0.0]
     pbar = [None]
-    
+    cache = {}  # decoded-params -> val_acc, skips retraining identical configs
+
+    def _cache_key(params: Dict):
+        # CSO explores continuous space but params decode to discrete configs;
+        # many distinct positions map to the same architecture. Round floats so
+        # near-identical configs hit the cache instead of retraining.
+        key = []
+        for name in sorted(params):
+            v = params[name]
+            key.append((name, round(float(v), 6) if isinstance(v, float) else v))
+        return tuple(key)
+
     def objective(params: Dict) -> float:
         """Train CNN with given hyperparameters and return validation accuracy."""
         eval_count[0] += 1
-        
+
+        key = _cache_key(params)
+        if key in cache:
+            val_acc = cache[key]
+            if pbar[0] is not None:
+                pbar[0].update(1)
+                pbar[0].set_postfix({'best': f'{best_so_far[0]:.4f}',
+                                     'current': f'{val_acc:.4f} (cached)'})
+            return val_acc
+
         try:
             # Create model and trainer
             model, trainer = create_cnn_from_params(
@@ -88,7 +108,8 @@ def create_cnn_objective(
             # Train
             result = trainer.train(X_train, y_train, X_val, y_val, verbose=False)
             val_acc = result['best_val_acc']
-            
+            cache[key] = val_acc
+
             # Update progress
             if val_acc > best_so_far[0]:
                 best_so_far[0] = val_acc
@@ -155,6 +176,8 @@ def run_cnn_optimization(
         Print progress
     """
     
+    set_seed(42)  # reproducible weight init / shuffling across runs
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = f'./results/cnn_cso_{timestamp}'
     os.makedirs(output_dir, exist_ok=True)

@@ -8,10 +8,35 @@ optimal hyperparameters for facial expression recognition.
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
 from typing import Dict, Tuple, List, Optional
 import numpy as np
 from tqdm import tqdm
+
+
+def _configure_backend():
+    """Enable fast math paths on CUDA (TF32 + cuDNN autotuning).
+
+    These are no-ops on CPU/MPS. cuDNN benchmark autotunes conv kernels for the
+    fixed 48x48 input size used throughout, which is a sizeable speedup when the
+    same shapes are seen repeatedly (exactly the CSO inner loop).
+    """
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+
+_configure_backend()
+
+
+def set_seed(seed: int = 42):
+    """Seed Python, NumPy and torch RNGs for reproducible training."""
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 class ConfigurableCNN(nn.Module):
@@ -119,7 +144,8 @@ class CNNTrainer:
         weight_decay: float = 1e-4,
         epochs: int = 30,
         patience: int = 5,
-        device: str = 'auto'
+        device: str = 'auto',
+        use_amp: bool = True
     ):
         self.model = model
         self.learning_rate = learning_rate
@@ -127,7 +153,7 @@ class CNNTrainer:
         self.weight_decay = weight_decay
         self.epochs = epochs
         self.patience = patience
-        
+
         # Set device (prefer GPU: CUDA > MPS > CPU)
         if device == 'auto':
             if torch.cuda.is_available():
@@ -138,8 +164,13 @@ class CNNTrainer:
                 self.device = torch.device('cpu')
         else:
             self.device = torch.device(device)
-        
+
         self.model.to(self.device)
+
+        # Mixed precision. On CUDA (e.g. H100) bf16 autocast is a large, nearly
+        # free speedup with no loss scaler needed. Disabled off-CUDA.
+        self.use_amp = use_amp and self.device.type == 'cuda'
+        self.amp_dtype = torch.bfloat16
         
         # Optimizer and loss
         self.criterion = nn.CrossEntropyLoss()
@@ -157,15 +188,18 @@ class CNNTrainer:
         # Training history
         self.history = {'train_loss': [], 'train_acc': [], 'val_loss': [], 'val_acc': []}
     
-    def _prepare_data(self, X, y):
-        """Convert numpy arrays to DataLoader."""
-        X_tensor = torch.FloatTensor(X)
-        y_tensor = torch.LongTensor(y)
-        
-        dataset = TensorDataset(X_tensor, y_tensor)
-        loader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True)
-        
-        return loader
+    def _to_device(self, X, y):
+        """Move a whole numpy split onto the training device once.
+
+        The datasets here are small (FER2013 train is ~260 MB) so the entire
+        split fits in GPU memory. Transferring once and indexing on-device for
+        every batch/epoch removes the per-batch host->device copies that
+        dominated the old DataLoader path -- the key win when CSO trains many
+        models on the same data.
+        """
+        X_tensor = torch.as_tensor(np.asarray(X), dtype=torch.float32).to(self.device)
+        y_tensor = torch.as_tensor(np.asarray(y), dtype=torch.long).to(self.device)
+        return X_tensor, y_tensor
     
     def train(
         self, 
@@ -182,90 +216,82 @@ class CNNTrainer:
         -------
         Dict with best validation accuracy and training history
         """
-        train_loader = self._prepare_data(X_train, y_train)
-        val_loader = self._prepare_data(X_val, y_val)
-        
+        X_tr, y_tr = self._to_device(X_train, y_train)
+        X_va, y_va = self._to_device(X_val, y_val)
+        n_train = X_tr.size(0)
+
         best_val_acc = 0.0
         patience_counter = 0
         best_model_state = None
-        
+
         epoch_iter = range(self.epochs)
         if verbose:
             epoch_iter = tqdm(epoch_iter, desc="Training", unit="epoch")
-        
+
         for epoch in epoch_iter:
-            # Training phase
+            # Training phase -- shuffle indices on-device, slice batches.
             self.model.train()
             train_loss = 0.0
             train_correct = 0
-            train_total = 0
-            
-            for X_batch, y_batch in train_loader:
-                X_batch, y_batch = X_batch.to(self.device), y_batch.to(self.device)
-                
-                self.optimizer.zero_grad()
-                outputs = self.model(X_batch)
-                loss = self.criterion(outputs, y_batch)
-                loss.backward()
-                self.optimizer.step()
-                
-                train_loss += loss.item()
-                _, predicted = outputs.max(1)
-                train_total += y_batch.size(0)
-                train_correct += predicted.eq(y_batch).sum().item()
-            
-            train_loss /= len(train_loader)
-            train_acc = train_correct / train_total
-            
-            # Validation phase
-            self.model.eval()
-            val_loss = 0.0
-            val_correct = 0
-            val_total = 0
-            
-            with torch.no_grad():
-                for X_batch, y_batch in val_loader:
-                    X_batch, y_batch = X_batch.to(self.device), y_batch.to(self.device)
-                    
+            n_batches = 0
+            perm = torch.randperm(n_train, device=self.device)
+
+            for start in range(0, n_train, self.batch_size):
+                idx = perm[start:start + self.batch_size]
+                X_batch, y_batch = X_tr[idx], y_tr[idx]
+
+                self.optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=self.device.type,
+                                     dtype=self.amp_dtype,
+                                     enabled=self.use_amp):
                     outputs = self.model(X_batch)
                     loss = self.criterion(outputs, y_batch)
-                    
-                    val_loss += loss.item()
-                    _, predicted = outputs.max(1)
-                    val_total += y_batch.size(0)
-                    val_correct += predicted.eq(y_batch).sum().item()
-            
-            val_loss /= len(val_loader)
-            val_acc = val_correct / val_total
-            
+                loss.backward()
+                self.optimizer.step()
+
+                train_loss += loss.item()
+                n_batches += 1
+                train_correct += outputs.argmax(1).eq(y_batch).sum().item()
+
+            train_loss /= max(n_batches, 1)
+            train_acc = train_correct / n_train
+
+            # Validation phase (batched, no grad).
+            val_loss, val_acc = self._evaluate_split(X_va, y_va)
+
             # Record history
             self.history['train_loss'].append(train_loss)
             self.history['train_acc'].append(train_acc)
             self.history['val_loss'].append(val_loss)
             self.history['val_acc'].append(val_acc)
-            
+
             # Update learning rate
             self.scheduler.step(val_acc)
-            
+
             # Update progress bar
             if verbose:
                 epoch_iter.set_postfix({
                     'train_acc': f'{train_acc:.4f}',
                     'val_acc': f'{val_acc:.4f}'
                 })
-            
-            # Early stopping check
+
+            # Early stopping check. Clone+detach to CPU so the snapshot is a
+            # true copy -- state_dict().copy() is shallow and its tensors keep
+            # mutating as training continues, silently corrupting "best".
             if val_acc > best_val_acc:
                 best_val_acc = val_acc
                 patience_counter = 0
-                best_model_state = self.model.state_dict().copy()
+                best_model_state = {
+                    k: v.detach().cpu().clone()
+                    for k, v in self.model.state_dict().items()
+                }
             else:
                 patience_counter += 1
                 if patience_counter >= self.patience:
                     if verbose:
                         print(f"\nEarly stopping at epoch {epoch + 1}")
                     break
-        
+
         # Restore best model
         if best_model_state is not None:
             self.model.load_state_dict(best_model_state)
@@ -277,31 +303,44 @@ class CNNTrainer:
             'history': self.history
         }
     
-    def evaluate(self, X_test: np.ndarray, y_test: np.ndarray) -> Dict:
-        """Evaluate model on test set."""
+    @torch.no_grad()
+    def _evaluate_split(self, X_tensor: torch.Tensor, y_tensor: torch.Tensor):
+        """Return (mean_loss, accuracy) over an on-device split, batched."""
         self.model.eval()
-        
-        X_tensor = torch.FloatTensor(X_test).to(self.device)
-        y_tensor = torch.LongTensor(y_test).to(self.device)
-        
-        with torch.no_grad():
-            outputs = self.model(X_tensor)
-            _, predicted = outputs.max(1)
-            
-            accuracy = predicted.eq(y_tensor).sum().item() / len(y_test)
-            
-            # Per-class accuracy
-            per_class_correct = {}
-            per_class_total = {}
-            
-            for true, pred in zip(y_test, predicted.cpu().numpy()):
-                if true not in per_class_total:
-                    per_class_total[true] = 0
-                    per_class_correct[true] = 0
-                per_class_total[true] += 1
-                if true == pred:
-                    per_class_correct[true] += 1
-        
+        n = X_tensor.size(0)
+        total_loss = 0.0
+        n_batches = 0
+        correct = 0
+        for start in range(0, n, self.batch_size):
+            X_batch = X_tensor[start:start + self.batch_size]
+            y_batch = y_tensor[start:start + self.batch_size]
+            with torch.autocast(device_type=self.device.type,
+                                 dtype=self.amp_dtype,
+                                 enabled=self.use_amp):
+                outputs = self.model(X_batch)
+                loss = self.criterion(outputs, y_batch)
+            total_loss += loss.item()
+            n_batches += 1
+            correct += outputs.argmax(1).eq(y_batch).sum().item()
+        return total_loss / max(n_batches, 1), correct / max(n, 1)
+
+    @torch.no_grad()
+    def evaluate(self, X_test: np.ndarray, y_test: np.ndarray) -> Dict:
+        """Evaluate model on test set (batched to bound peak memory)."""
+        self.model.eval()
+        X_tensor, y_tensor = self._to_device(X_test, y_test)
+
+        preds = []
+        for start in range(0, X_tensor.size(0), self.batch_size):
+            X_batch = X_tensor[start:start + self.batch_size]
+            with torch.autocast(device_type=self.device.type,
+                                 dtype=self.amp_dtype,
+                                 enabled=self.use_amp):
+                outputs = self.model(X_batch)
+            preds.append(outputs.argmax(1))
+        predicted = torch.cat(preds)
+        accuracy = predicted.eq(y_tensor).sum().item() / max(len(y_test), 1)
+
         return {
             'accuracy': accuracy,
             'predictions': predicted.cpu().numpy()

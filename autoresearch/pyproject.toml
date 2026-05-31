@@ -1,0 +1,16 @@
+[project]
+name = "fer2013-autoresearch"
+version = "0.1.0"
+description = "FER2013 adaptation of karpathy/autoresearch: agent maximizes val_acc by editing train.py"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0.0",
+    "numpy>=1.24.0",
+    "scikit-learn>=1.3.0",
+    "pandas>=2.0.0",
+    "pillow>=10.0.0",
+    "kagglehub>=0.2.0",
+]
+
+# H100 / CUDA wheels: pin an index if your environment needs it, e.g.
+#   uv pip install torch --index-url https://download.pytorch.org/whl/cu124

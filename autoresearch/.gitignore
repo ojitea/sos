@@ -1,0 +1,10 @@
+# Cached fixed split (regenerate with `uv run prepare.py`)
+data_cache/
+
+# Per-experiment logs
+run.log
+*.log
+
+# uv / build
+.venv/
+__pycache__/
